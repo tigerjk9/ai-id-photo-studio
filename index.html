@@ -136,7 +136,7 @@
             </div>
             
             <!-- Error and Loading Section -->
-            <div id="error-message" class="hidden text-center my-4 p-3 bg-red-900/50 text-red-300 rounded-lg max-w-2xl mx-auto"></div>
+            <div id="error-message" role="alert" class="hidden text-center my-4 p-3 bg-red-900/50 text-red-300 rounded-lg max-w-2xl mx-auto break-words"></div>
             <div id="spinner" class="hidden w-full flex justify-center items-center mt-12">
                 <svg xmlns="http://www.w3.org/2000/svg" width="48" height="48" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1" stroke-linecap="round" stroke-linejoin="round" class="animate-spin text-[#e3d9c6]">
                     <path d="M21 6v.397a5 5 0 0 1-2.418 4.349l-2.01 1.256a5 5 0 0 0-2.572 4.342V21"></path><path d="M3 18v-.397a5 5 0 0 1 2.418-4.349l-2.01-1.256a5 5 0 0 0 2.572-4.342V3"></path><path d="M3 6h18"></path><path d="M3 18h18"></path>
@@ -148,8 +148,9 @@
                 <div class="text-center border-b border-gray-700 pb-8 mb-10">
                     <h2 class="text-4xl font-myeongjo font-bold">AI 증명사진</h2>
                     <p class="text-gray-400 mt-2">AI가 만든 증명사진 결과입니다.</p>
+                    <p id="progress-status" role="status" aria-live="polite" class="text-sm text-gray-400 mt-3 min-h-[1.25rem]"></p>
                     <div class="flex justify-center items-center gap-4 mt-6">
-                        <button id="download-all-button" class="bg-green-600/80 text-white font-semibold py-2 px-5 rounded-md shadow-md hover:bg-green-500 transition-colors">모두 저장하기</button>
+                        <button id="download-all-button" class="bg-green-600/80 text-white font-semibold py-2 px-5 rounded-md shadow-md hover:bg-green-500 transition-colors disabled:bg-gray-800 disabled:text-gray-500 disabled:shadow-none disabled:cursor-not-allowed" disabled>모두 저장하기</button>
                         <button id="reset-button" class="bg-gray-700/80 text-white font-semibold py-2 px-5 rounded-md shadow-md hover:bg-gray-600 transition-colors">새로 시작하기</button>
                     </div>
                 </div>
@@ -179,11 +180,15 @@
 document.addEventListener('DOMContentLoaded', () => {
 
     // --- STATE MANAGEMENT ---
-    let originalImage = null; // { file, base64 }
+    let originalImage = null; // { base64(dataURL), mimeType }
     let generatedImages = [];
     let isGenerating = false;
     let apiKey = '';
     let generationCount = 1;
+    let runId = 0; // 생성/초기화마다 증가 — 이전 실행의 늦은 응답은 무시
+    let queue = [];
+    let activeJobs = 0;
+    const controllers = new Set();
 
     // --- DOM ELEMENTS ---
     const imageUploadInput = document.getElementById('image-upload');
@@ -207,6 +212,7 @@ document.addEventListener('DOMContentLoaded', () => {
     const styleCheckboxesContainer = document.getElementById('style-checkboxes');
     const generationCountSlider = document.getElementById('generation-count-slider');
     const generationCountValue = document.getElementById('generation-count-value');
+    const progressStatus = document.getElementById('progress-status');
 
     // --- CONSTANTS ---
     const PHOTO_STYLES = [
@@ -220,6 +226,28 @@ document.addEventListener('DOMContentLoaded', () => {
         { name: "신뢰감 (정면)", prompt: "**ABSOLUTE MANDATE: 100% STRAIGHT, FRONT-FACING PASSPORT-STYLE POSE.** This is the single most important, non-negotiable rule. The subject's head, torso, and shoulders MUST be perfectly square to the camera. ZERO rotation, tilting, or angling of the body is permitted. Explicitly REJECT the common portrait style where the body is angled and the head turns to the camera. This is a strict, government ID-style photo. A highly realistic, professional ID-style photograph (headshot). **Crucial Framing**: Ensure there is sufficient empty space above the subject's head. The top of the hair must NOT be cropped. Wearing a professional, well-fitted dark navy or charcoal suit. Background is a solid, clean, very light blue-gray. Confident and direct expression. 85mm portrait lens. Core facial features must be precisely preserved. No text. Final check: The pose must be perfectly straight-on." },
         { name: "신뢰감 (측면)", prompt: "**Primary Pose Instruction: Professional Angled Portrait.** The subject's body is angled to the left, and their head turns to face the camera directly. This is the main pose for the photograph. A highly realistic, professional ID-style photograph (headshot). **Crucial Framing**: Ensure there is sufficient empty space above the subject's head. The top of the hair must NOT be cropped. Wearing a professional, well-fitted dark navy or charcoal suit. Background is a solid, clean, very light blue-gray. Confident and direct expression. 85mm portrait lens. Core facial features, ethnicity, and gender must be precisely preserved. No text. The final image should clearly feature this angled pose." },
     ];
+
+    const MAX_CONCURRENCY = 3;          // 동시에 보내는 요청 수
+    const REQUEST_TIMEOUT_MS = 90000;   // 요청 1건당 최대 대기 시간
+    const MAX_SIDE = 2048;              // 업로드 사진 긴 변 최대(px)
+    const MAX_UPLOAD_BYTES = 4 * 1024 * 1024;
+    const MIN_SIDE = 256;
+    const SEND_AS_IS_TYPES = ['image/jpeg', 'image/png', 'image/webp', 'image/heic', 'image/heif'];
+    const SAFETY_REASONS = ['SAFETY', 'IMAGE_SAFETY', 'PROHIBITED_CONTENT', 'IMAGE_PROHIBITED_CONTENT', 'BLOCKLIST', 'SPII'];
+    const ERROR_TEXT = {
+        key: 'API 키가 올바르지 않습니다. 키를 다시 확인해주세요.',
+        auth: 'API 키 인증에 실패했습니다. 키를 다시 확인해주세요.',
+        forbidden: '이 API 키로는 이미지 생성을 사용할 수 없습니다. Gemini API 사용 설정과 키 권한을 확인해주세요.',
+        badRequest: '요청을 처리하지 못했습니다. 다른 사진으로 다시 시도해주세요.',
+        rate: '요청이 많아 잠시 제한되었습니다. 잠시 후 다시 시도해주세요.',
+        quota: 'API 사용 한도를 모두 사용했습니다. 한도가 초기화된 뒤(보통 다음 날) 다시 시도하거나 결제 설정을 확인해주세요.',
+        server: 'AI 서버에 일시적인 문제가 있습니다. 잠시 후 다시 시도해주세요.',
+        network: '인터넷 연결이 불안정합니다. 연결을 확인한 뒤 다시 시도해주세요.',
+        timeout: '응답이 너무 오래 걸려 중단했습니다. 다시 시도해주세요.',
+        safety: 'AI 안전 정책에 의해 생성이 차단되었습니다. 다시 시도하거나 다른 사진을 사용해주세요.',
+        noImage: 'AI가 이미지를 돌려주지 않았습니다. 다시 시도해주세요.',
+        unknown: '알 수 없는 오류가 발생했습니다. 다시 시도해주세요.'
+    };
 
     // --- INITIALIZATION ---
     PHOTO_STYLES.forEach((style, index) => {
@@ -247,89 +275,246 @@ document.addEventListener('DOMContentLoaded', () => {
         const selectedStyles = Array.from(styleCheckboxes).filter(cb => cb.checked);
         generateButton.disabled = isGenerating || !apiKey || !originalImage || selectedStyles.length === 0;
     };
+    const sanitizeFilename = (name) => name.replace(/[\/\\:*?"<>|\s]/g, '_');
+    const extFromMime = (mime) => ({ 'image/jpeg': 'jpg', 'image/jpg': 'jpg', 'image/webp': 'webp' })[mime] || 'png';
+
+    const createCard = (image, index) => {
+        const card = document.createElement('div');
+        card.className = "bg-black/20 rounded-md shadow-lg transition-all duration-300 ease-in-out hover:shadow-2xl hover:shadow-black/50 hover:-translate-y-2 group border border-gray-800 flex flex-col";
+
+        const imageContainerContent =
+            image.status === 'completed' ? `<img src="${image.src}" alt="${image.name}" class="w-full h-full object-contain transition-transform duration-300 group-hover:scale-105">` :
+            image.status === 'failed' ? `<div class="text-red-400 p-4 text-center"><p>생성 실패</p><p class="error-reason text-xs text-red-300/80 mt-1 break-keep"></p><button data-index="${index}" class="retry-button mt-3 bg-gray-700/80 text-white text-sm font-semibold py-1 px-4 rounded-md hover:bg-gray-600 transition-colors">다시 시도</button></div>` :
+            `<div class="w-full h-full flex items-center justify-center"><svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="animate-spin text-gray-500"><path d="M21 12a9 9 0 1 1-6.219-8.56"></path></svg></div>`;
+
+        card.innerHTML = `
+            <div class="w-full bg-black rounded-t-md flex items-center justify-center overflow-hidden ${image.status === 'completed' ? 'cursor-pointer' : ''}" data-index="${index}" style="aspect-ratio: 3/4;">
+                ${imageContainerContent}
+            </div>
+            <div class="p-3 flex-grow flex flex-col justify-between">
+                <h3 class="font-semibold text-center text-md text-gray-300 mb-3">${image.name}</h3>
+                <button
+                    data-index="${index}"
+                    class="w-full bg-gray-700/80 text-white font-semibold py-2 px-4 rounded-md shadow-md hover:bg-gray-600 transition-colors disabled:bg-gray-800 disabled:text-gray-500 disabled:cursor-not-allowed flex items-center justify-center gap-2 download-button"
+                    ${image.status !== 'completed' ? 'disabled' : ''}
+                >
+                    <svg xmlns="http://www.w3.org/2000/svg" class="h-5 w-5" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-8l-4 4m0 0l-4-4m4 4V4"></path></svg>
+                    <span>저장하기</span>
+                </button>
+            </div>
+        `;
+        const reason = card.querySelector('.error-reason');
+        if (reason) reason.textContent = image.error || ERROR_TEXT.unknown;
+        return card;
+    };
     const renderResultsGrid = () => {
         resultsGrid.innerHTML = '';
-        generatedImages.forEach((image, index) => {
-            const card = document.createElement('div');
-            card.className = "bg-black/20 rounded-md shadow-lg transition-all duration-300 ease-in-out hover:shadow-2xl hover:shadow-black/50 hover:-translate-y-2 group border border-gray-800 flex flex-col";
-            
-            const imageContainerContent = 
-                image.status === 'completed' ? `<img src="${image.src}" alt="${image.name}" class="w-full h-full object-cover transition-transform duration-300 group-hover:scale-105">` :
-                image.status === 'failed' ? `<div class="text-red-400 p-4 text-center">생성 실패</div>` :
-                `<div class="w-full h-full flex items-center justify-center"><svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="animate-spin text-gray-500"><path d="M21 12a9 9 0 1 1-6.219-8.56"></path></svg></div>`;
-
-            card.innerHTML = `
-                <div class="w-full bg-black rounded-t-md flex items-center justify-center overflow-hidden ${image.status === 'completed' ? 'cursor-pointer' : ''}" data-index="${index}" style="aspect-ratio: 3/4;">
-                    ${imageContainerContent}
-                </div>
-                <div class="p-3 flex-grow flex flex-col justify-between">
-                    <h3 class="font-semibold text-center text-md text-gray-300 mb-3">${image.name}</h3>
-                    <button 
-                        data-index="${index}"
-                        class="w-full bg-gray-700/80 text-white font-semibold py-2 px-4 rounded-md shadow-md hover:bg-gray-600 transition-colors disabled:bg-gray-800 disabled:text-gray-500 disabled:cursor-not-allowed flex items-center justify-center gap-2 download-button"
-                        ${image.status !== 'completed' ? 'disabled' : ''}
-                    >
-                        <svg xmlns="http://www.w3.org/2000/svg" class="h-5 w-5" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-8l-4 4m0 0l-4-4m4 4V4"></path></svg>
-                        <span>저장하기</span>
-                    </button>
-                </div>
-            `;
-            resultsGrid.appendChild(card);
-        });
+        generatedImages.forEach((image, index) => resultsGrid.appendChild(createCard(image, index)));
+    };
+    // 바뀐 카드 하나만 다시 그림
+    const updateCard = (index) => {
+        const old = resultsGrid.children[index];
+        if (old) old.replaceWith(createCard(generatedImages[index], index));
+    };
+    const updateProgress = () => {
+        const total = generatedImages.length;
+        const done = generatedImages.filter(img => img.status === 'completed').length;
+        const failed = generatedImages.filter(img => img.status === 'failed').length;
+        isGenerating = done + failed < total;
+        if (total === 0) {
+            progressStatus.textContent = '';
+        } else if (isGenerating) {
+            progressStatus.textContent = `${done + failed}/${total} 완료` + (failed ? ` · ${failed}장 실패` : '');
+        } else {
+            const reasons = [...new Set(generatedImages.filter(img => img.status === 'failed').map(img => img.error))];
+            progressStatus.textContent = `${total}장 중 ${done}장 완료` + (failed ? ` · ${failed}장 실패` : '') +
+                (failed && reasons.length === 1 ? ` — ${reasons[0]}` : '');
+        }
+        downloadAllButton.disabled = isGenerating || done === 0;
+        updateGenerateButtonState();
     };
 
     // --- CORE LOGIC FUNCTIONS ---
-    const handleImageChange = (e) => {
+    const readFileAsDataURL = (file) => new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(reader.result);
+        reader.onerror = () => reject(reader.error);
+        reader.readAsDataURL(file);
+    });
+    const loadImage = (src) => new Promise((resolve, reject) => {
+        const img = new Image();
+        img.onload = () => resolve(img);
+        img.onerror = reject;
+        img.src = src;
+    });
+
+    const handleImageChange = async (e) => {
         const file = e.target.files[0];
-        if (file) {
-            clearError();
-            const reader = new FileReader();
-            reader.onloadend = () => {
-                originalImage = { file: file, base64: reader.result };
-                imagePreview.src = originalImage.base64;
-                imagePlaceholder.classList.add('hidden');
-                imagePreviewContainer.classList.remove('hidden');
-                uploadLabel.textContent = '다른 사진 선택';
-                optionsSection.classList.remove('hidden');
-                updateGenerateButtonState();
-            };
-            reader.readAsDataURL(file);
+        if (!file) return;
+        clearError();
+        imageUploadInput.value = ''; // 같은 파일을 다시 골라도 change 이벤트가 오도록
+        if (file.type && !file.type.startsWith('image/')) {
+            showError('사진(이미지) 파일만 올릴 수 있습니다. JPG나 PNG 사진을 선택해주세요.');
+            return;
         }
+        let dataUrl, img;
+        try {
+            dataUrl = await readFileAsDataURL(file);
+            img = await loadImage(dataUrl);
+        } catch {
+            showError('이 사진은 브라우저에서 열 수 없는 형식입니다(예: HEIC). JPG나 PNG로 바꿔서 다시 올려주세요.');
+            return;
+        }
+        let mimeType = file.type;
+        const longSide = Math.max(img.naturalWidth, img.naturalHeight);
+        if (longSide > MAX_SIDE || file.size > MAX_UPLOAD_BYTES || !SEND_AS_IS_TYPES.includes(mimeType)) {
+            // 너무 크거나 API가 받지 않는 형식이면 긴 변 2048px JPEG로 줄여서 보냄
+            const scale = Math.min(1, MAX_SIDE / longSide);
+            const canvas = document.createElement('canvas');
+            canvas.width = Math.round(img.naturalWidth * scale);
+            canvas.height = Math.round(img.naturalHeight * scale);
+            const ctx = canvas.getContext('2d');
+            ctx.fillStyle = '#ffffff';
+            ctx.fillRect(0, 0, canvas.width, canvas.height);
+            ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+            dataUrl = canvas.toDataURL('image/jpeg', 0.92);
+            mimeType = 'image/jpeg';
+        }
+        originalImage = { base64: dataUrl, mimeType };
+        imagePreview.src = dataUrl;
+        imagePlaceholder.classList.add('hidden');
+        imagePreviewContainer.classList.remove('hidden');
+        uploadLabel.textContent = '다른 사진 선택';
+        optionsSection.classList.remove('hidden');
+        if (longSide < MIN_SIDE) {
+            showError('사진 해상도가 낮습니다. 이대로도 생성할 수 있지만, 더 크고 선명한 사진일수록 결과가 좋습니다.');
+        }
+        updateGenerateButtonState();
     };
 
     const getBase64Data = (dataUrl) => dataUrl.split(',')[1];
 
-    const generateImageAPI = async (userApiKey, prompt, base64ImageData, mimeType, retries = 3, delay = 1000) => {
+    const apiError = (kind, message) => Object.assign(new Error(message || ERROR_TEXT[kind] || ERROR_TEXT.unknown), { kind });
+    const parseJSON = (text) => { try { return JSON.parse(text); } catch { return null; } };
+    const sleep = (ms, signal) => new Promise((resolve, reject) => {
+        const timer = setTimeout(resolve, ms);
+        signal.addEventListener('abort', () => { clearTimeout(timer); reject(apiError('abort')); }, { once: true });
+    });
+    // 429 중에서 기다려도 풀리지 않는 한도 소진(일일 한도·한도 0 등)인지 판단
+    const isQuotaExhausted = (error) => {
+        const message = error?.message || '';
+        const quotaIds = (error?.details || []).flatMap(d => (d.violations || []).map(v => v.quotaId || '')).join(' ');
+        if (/PerDay/i.test(quotaIds) || /per ?day|daily|limit: 0\b/i.test(message)) return true;
+        if (/PerMinute/i.test(quotaIds)) return false;
+        return /exceeded your current quota/i.test(message);
+    };
+    const errorFromResponse = (status, data) => {
+        const error = data?.error || {};
+        const message = error.message || '';
+        const reasons = (error.details || []).map(d => d.reason).join(' ');
+        if (status === 400) {
+            if (/API_KEY_INVALID/.test(reasons) || /API key not valid/i.test(message)) return apiError('key');
+            return apiError('badRequest');
+        }
+        if (status === 401) return apiError('auth');
+        if (status === 403) return apiError('forbidden');
+        if (status === 429) return apiError(isQuotaExhausted(error) ? 'quota' : 'rate');
+        if (status >= 500) return apiError('server');
+        return apiError('unknown', `${ERROR_TEXT.unknown} (${status})`);
+    };
+
+    // 요청 1번: 타임아웃(90초)과 취소(초기화)를 함께 처리하고, 본문까지 받은 뒤 반환
+    const fetchOnce = async (url, options, signal) => {
+        if (signal.aborted) throw apiError('abort');
+        const controller = new AbortController();
+        const onAbort = () => controller.abort();
+        signal.addEventListener('abort', onAbort, { once: true });
+        let timedOut = false;
+        const timer = setTimeout(() => { timedOut = true; controller.abort(); }, REQUEST_TIMEOUT_MS);
+        try {
+            const response = await fetch(url, { ...options, signal: controller.signal });
+            const text = await response.text();
+            return { status: response.status, ok: response.ok, data: parseJSON(text) };
+        } catch (err) {
+            if (signal.aborted) throw apiError('abort');
+            if (timedOut) throw apiError('timeout');
+            throw apiError('network');
+        } finally {
+            clearTimeout(timer);
+            signal.removeEventListener('abort', onAbort);
+        }
+    };
+
+    const generateImageAPI = async (userApiKey, prompt, base64ImageData, mimeType, signal, retries = 3, delay = 1000) => {
         const apiUrl = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-image:generateContent?key=${userApiKey}`;
         const payload = {
             contents: [{ parts: [{ text: prompt }, { inlineData: { mimeType: mimeType, data: base64ImageData } }] }],
             generationConfig: { responseModalities: ['IMAGE'] },
         };
-        try {
-            const response = await fetch(apiUrl, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
+        for (let attempt = 0; ; attempt++) {
+            const response = await fetchOnce(apiUrl, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) }, signal);
             if (!response.ok) {
-                if (response.status === 429 && retries > 0) {
-                    await new Promise(res => setTimeout(res, delay));
-                    return generateImageAPI(userApiKey, prompt, base64ImageData, mimeType, retries - 1, delay * 2);
+                const error = errorFromResponse(response.status, response.data);
+                // 일시적 요청 제한(429)만 재시도(1·2·4초 대기). 한도 소진·키 오류(400/401/403)는 재시도하지 않음
+                if (error.kind === 'rate' && attempt < retries) {
+                    await sleep(delay * 2 ** attempt, signal);
+                    continue;
                 }
-                const errorData = await response.json();
-                throw new Error(errorData.error?.message || `API 요청 실패: ${response.status}`);
+                throw error;
             }
-            const result = await response.json();
-            const base64Data = result?.candidates?.[0]?.content?.parts?.find(p => p.inlineData)?.inlineData?.data;
-            if (!base64Data) {
-                console.error("API Response did not contain image data. Full response:", JSON.stringify(result, null, 2));
-                throw new Error("API 응답에서 이미지 데이터를 찾을 수 없습니다. 안전 필터에 의해 차단되었을 수 있습니다.");
+            const result = response.data;
+            if (!result) throw apiError('server');
+            const candidate = result.candidates?.[0];
+            const imagePart = candidate?.content?.parts?.find(p => p.inlineData?.data);
+            if (imagePart) {
+                const outMime = imagePart.inlineData.mimeType || 'image/png';
+                return { src: `data:${outMime};base64,${imagePart.inlineData.data}`, ext: extFromMime(outMime) };
             }
-            return `data:image/png;base64,${base64Data}`;
-        } catch (err) {
-            console.error(`Error generating image for prompt "${prompt}":`, err);
-            showError(`이미지 생성 오류: ${err.message}`);
-            return null;
+            if (result.promptFeedback?.blockReason || SAFETY_REASONS.includes(candidate?.finishReason)) throw apiError('safety');
+            throw apiError('noImage');
         }
     };
 
-    const handleGenerateClick = async () => {
+    // --- 작업 대기열: 동시에 최대 3건만 요청 ---
+    const abortAll = () => {
+        controllers.forEach(c => c.abort());
+        controllers.clear();
+        queue = [];
+    };
+    const enqueue = (index) => {
+        queue.push({ index, run: runId });
+        pumpQueue();
+    };
+    const pumpQueue = () => {
+        while (activeJobs < MAX_CONCURRENCY && queue.length > 0) {
+            const job = queue.shift();
+            if (job.run !== runId) continue;
+            activeJobs++;
+            runJob(job).finally(() => { activeJobs--; pumpQueue(); });
+        }
+    };
+    const runJob = async ({ index, run }) => {
+        const image = generatedImages[index];
+        const controller = new AbortController();
+        controllers.add(controller);
+        let update;
+        try {
+            const result = await generateImageAPI(apiKey, image.prompt, getBase64Data(originalImage.base64), originalImage.mimeType, controller.signal);
+            update = { status: 'completed', src: result.src, ext: result.ext, error: null };
+        } catch (err) {
+            if (err.kind === 'abort') return;
+            console.warn('이미지 생성 실패:', image.name, err.kind || 'unknown');
+            update = { status: 'failed', src: null, error: err.kind ? err.message : ERROR_TEXT.unknown };
+        } finally {
+            controllers.delete(controller);
+        }
+        if (run !== runId) return; // 초기화되었거나 새로 시작된 실행의 결과는 버림
+        Object.assign(image, update);
+        updateCard(index);
+        updateProgress();
+    };
+
+    const handleGenerateClick = () => {
         const selectedStyleIndexes = Array.from(styleCheckboxes)
             .filter(cb => cb.checked)
             .map(cb => parseInt(cb.value, 10));
@@ -339,12 +524,11 @@ document.addEventListener('DOMContentLoaded', () => {
             return;
         }
 
-        isGenerating = true;
-        updateGenerateButtonState();
+        abortAll();
+        runId++;
         clearError();
         uploadSection.classList.add('hidden');
-        spinner.classList.remove('hidden');
-        
+
         const tasks = [];
         selectedStyleIndexes.forEach(index => {
             const style = PHOTO_STYLES[index];
@@ -356,75 +540,81 @@ document.addEventListener('DOMContentLoaded', () => {
             }
         });
 
-        generatedImages = tasks.map(task => ({ name: task.name, status: 'loading', src: null }));
+        generatedImages = tasks.map(task => ({ name: task.name, prompt: task.prompt, status: 'loading', src: null, error: null }));
         renderResultsGrid();
         resultsSection.classList.remove('hidden');
-        spinner.classList.add('hidden');
-
-        const originalBase64Data = getBase64Data(originalImage.base64);
-        const originalMimeType = originalImage.file.type;
-        
-        const generationPromises = tasks.map((task, index) =>
-            generateImageAPI(apiKey, task.prompt, originalBase64Data, originalMimeType).then(src => {
-                generatedImages[index] = { ...generatedImages[index], status: src ? 'completed' : 'failed', src: src };
-                renderResultsGrid();
-            })
-        );
-
-        await Promise.all(generationPromises);
-        isGenerating = false;
-        updateGenerateButtonState();
+        updateProgress();
+        generatedImages.forEach((_, index) => enqueue(index));
     };
 
-    const handleDownload = (imageSrc, filename) => {
-        if (!imageSrc) return;
+    const handleRetry = (index) => {
+        const image = generatedImages[index];
+        if (!image || image.status !== 'failed' || !originalImage) return;
+        Object.assign(image, { status: 'loading', src: null, error: null });
+        updateCard(index);
+        updateProgress();
+        enqueue(index);
+    };
+
+    const handleDownload = (image) => {
+        if (!image?.src) return;
         const link = document.createElement('a');
-        link.href = imageSrc;
-        link.download = `${filename.replace(/\s/g, '_')}.png`;
+        link.href = image.src;
+        link.download = `${sanitizeFilename(image.name)}.${image.ext || 'png'}`;
         document.body.appendChild(link);
         link.click();
         document.body.removeChild(link);
     };
 
     const handleDownloadAll = async () => {
+        const completed = generatedImages.filter(img => img.status === 'completed');
+        if (isGenerating || completed.length === 0) return;
         if (typeof window.JSZip === 'undefined') {
             showError("다운로드 라이브러리를 불러오는 중입니다. 잠시 후 다시 시도해주세요.");
             return;
         }
-        const zip = new window.JSZip();
-        const imagePromises = generatedImages
-            .filter(img => img.status === 'completed')
-            .map(async (img) => {
+        downloadAllButton.disabled = true;
+        try {
+            const zip = new window.JSZip();
+            await Promise.all(completed.map(async (img) => {
                 const response = await fetch(img.src);
                 const blob = await response.blob();
-                zip.file(`${img.name.replace(/\s/g, '_')}.png`, blob);
-            });
-        await Promise.all(imagePromises);
-        zip.generateAsync({ type: "blob" }).then((content) => {
+                zip.file(`${sanitizeFilename(img.name)}.${img.ext || 'png'}`, blob);
+            }));
+            const content = await zip.generateAsync({ type: "blob" });
+            const url = URL.createObjectURL(content);
             const link = document.createElement('a');
-            link.href = URL.createObjectURL(content);
+            link.href = url;
             link.download = "AI_증명사진.zip";
             document.body.appendChild(link);
             link.click();
             document.body.removeChild(link);
-        });
+            setTimeout(() => URL.revokeObjectURL(url), 1000);
+        } catch (err) {
+            showError("압축 파일을 만들지 못했습니다. 사진을 하나씩 저장해주세요.");
+        } finally {
+            updateProgress();
+        }
     };
 
     const handleReset = () => {
+        abortAll();
+        runId++;
         originalImage = null;
         generatedImages = [];
-        isGenerating = false;
-        
+        resultsGrid.innerHTML = '';
+        updateProgress();
+
         imageUploadInput.value = '';
         imagePreview.src = '';
         imagePlaceholder.classList.remove('hidden');
         imagePreviewContainer.classList.add('hidden');
         uploadLabel.textContent = '사진 선택하기';
-        
+
         resultsSection.classList.add('hidden');
         uploadSection.classList.remove('hidden');
         optionsSection.classList.add('hidden');
-        
+
         styleCheckboxes.forEach(cb => cb.checked = true);
         generationCountSlider.value = 1;
         generationCountValue.textContent = '1';
@@ -457,12 +647,17 @@ document.addEventListener('DOMContentLoaded', () => {
 
     resultsGrid.addEventListener('click', (e) => {
         const target = e.target;
+        const retryBtn = target.closest('.retry-button');
+        if (retryBtn) {
+            handleRetry(Number(retryBtn.dataset.index));
+            return;
+        }
         const downloadBtn = target.closest('.download-button');
         if (downloadBtn) {
             const index = downloadBtn.dataset.index;
             const image = generatedImages[index];
             if (image && image.status === 'completed') {
-                handleDownload(image.src, image.name);
+                handleDownload(image);
             }
             return;
         }
@@ -474,6 +669,7 @@ document.addEventListener('DOMContentLoaded', () => {
              if (image && image.status === 'completed') {
                  modalImage.src = image.src;
                  imageModal.classList.add('show');
+                 modalCloseButton.focus();
              }
         }
     });
@@ -483,6 +679,9 @@ document.addEventListener('DOMContentLoaded', () => {
         if (e.target === imageModal) {
             imageModal.classList.remove('show');
         }
+    });
+    document.addEventListener('keydown', (e) => {
+        if (e.key === 'Escape') imageModal.classList.remove('show');
     });
 });
 </script>

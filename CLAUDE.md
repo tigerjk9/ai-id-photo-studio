@@ -16,7 +16,8 @@
 - 사용자가 API 키 직접 입력 (서버리스)
 - 원본 사진 + 프롬프트를 `generateContent` API로 전송
 - `responseModalities: ['IMAGE']`로 이미지 생성
-- 429 에러 시 exponential backoff 재시도 (최대 3회)
+- 요청은 동시에 최대 3건씩 대기열로 처리, 요청당 90초 타임아웃
+- 일시적 429(요청 제한)만 exponential backoff 재시도 (최대 3회, 1·2·4초). 한도 소진(일일 한도 등)·400/401/403은 재시도 안 함
 
 ## 스타일 (6종)
 
@@ -24,11 +25,11 @@
 
 ## 배포
 
-- GitHub Pages: https://tigerjk9.github.io/ai-id-photo-studio/
+- Vercel: https://ai-id-photo-studio.vercel.app/
 - main 브랜치에서 직접 배포
 
 ## 주의사항
 
-- 모델명 변경 시 `generateImageAPI` 함수의 apiUrl 수정 필요 (line ~303)
-- 프롬프트는 `PHOTO_STYLES` 배열에 정의 (line ~212)
+- 모델명 변경 시 `generateImageAPI` 함수의 apiUrl 수정 필요 (line ~449)
+- 프롬프트는 `PHOTO_STYLES` 배열에 정의 (line ~218)
 - 강압적 프롬프트는 AI 생성 실패를 유발할 수 있으므로 균형 유지
