@@ -528,6 +528,7 @@ document.addEventListener('DOMContentLoaded', () => {
         const payload = {
             contents: [{ parts: [{ text: prompt }, { inlineData: { mimeType: mimeType, data: base64ImageData } }] }],
             generationConfig: { responseModalities: ['IMAGE'], imageConfig: { aspectRatio: '3:4' } }, // 증명사진 비율(세로 3:4)
+            safetySettings: ['HARASSMENT', 'HATE_SPEECH', 'SEXUALLY_EXPLICIT', 'DANGEROUS_CONTENT'].map(c => ({ category: 'HARM_CATEGORY_' + c, threshold: 'BLOCK_MEDIUM_AND_ABOVE' })), // 다른 두 사진 앱과 같은 안전 기준
         };
         for (let attempt = 0; ; attempt++) {
             const response = await fetchOnce(apiUrl, { method: 'POST', headers: { 'Content-Type': 'application/json', 'x-goog-api-key': headerKey }, body: JSON.stringify(payload) }, signal);
